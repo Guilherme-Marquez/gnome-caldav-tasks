@@ -1,11 +1,12 @@
 {
   "uuid": "caldav-tasks@pmetis.opendev",
   "name": "CalDAV Tasks",
-  "description": "Manage your CalDAV tasks directly from the GNOME Shell panel. Add, complete, and delete tasks.",
+  "description": "Manage your CalDAV tasks directly from the GNOME Shell panel. Add, complete, and delete tasks. Compatible with Nextcloud and other CalDAV servers.",
   "shell-version": [
     "46",
-    "48"
+    "48",
+    "50"
   ],
-  "version": 1,
+  "version": 2,
   "main": "extension.js"
 }

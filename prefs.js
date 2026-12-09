@@ -43,6 +43,22 @@ export default class CaldavTasksPreferences extends ExtensionPreferences {
         });
         group.add(passwordRow);
 
+        const viewGroup = new Adw.PreferencesGroup({
+            title: 'Display',
+            description: 'How tasks appear in the panel menu'
+        });
+        page.add(viewGroup);
+
+        const hideCompletedRow = new Adw.SwitchRow({
+            title: 'Hide completed tasks',
+            subtitle: 'Show only open tasks in the list',
+            active: settings.get_boolean('hide-completed')
+        });
+        hideCompletedRow.connect('notify::active', (widget) => {
+            settings.set_boolean('hide-completed', widget.active);
+        });
+        viewGroup.add(hideCompletedRow);
+
         window.add(page);
     }
 }

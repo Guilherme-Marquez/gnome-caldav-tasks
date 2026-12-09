@@ -1,6 +1,9 @@
 .task-circle {
     margin-right: 10px;
 }
+.task-summary {
+    max-width: 420px;
+}
 .task-completed {
     text-decoration: line-through;
     color: #888;

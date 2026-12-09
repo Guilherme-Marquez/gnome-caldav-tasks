@@ -1,5 +1,6 @@
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -97,6 +98,22 @@ export default class CaldavTasksExtension extends Extension {
 
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
+        this._hideCompletedItem = new PopupMenu.PopupSwitchMenuItem(
+            'Hide completed',
+            this._settings.get_boolean('hide-completed')
+        );
+        this._hideCompletedItem.connect('toggled', (item, state) => {
+            this._settings.set_boolean('hide-completed', state);
+            this._renderTasksFromCache();
+        });
+        this._settings.connect('changed::hide-completed', () => {
+            let hide = this._settings.get_boolean('hide-completed');
+            if (this._hideCompletedItem.state !== hide)
+                this._hideCompletedItem.setToggleState(hide);
+            this._renderTasksFromCache();
+        });
+        this._indicator.menu.addMenuItem(this._hideCompletedItem);
+
         // Refresh button
         let refreshItem = new PopupMenu.PopupMenuItem('Refresh');
         refreshItem.connect('activate', () => this._refreshTasks());
@@ -144,6 +161,104 @@ export default class CaldavTasksExtension extends Extension {
         };
     }
 
+    _authHeader(username, password) {
+        return GLib.base64_encode(new TextEncoder().encode(`${username}:${password}`));
+    }
+
+    _absoluteUrl(baseUrl, href) {
+        if (!href)
+            return baseUrl;
+        if (/^https?:\/\//i.test(href))
+            return href;
+        let originMatch = baseUrl.match(/^(https?:\/\/[^/]+)/i);
+        let origin = originMatch ? originMatch[1] : baseUrl.replace(/\/$/, '');
+        return origin + (href.startsWith('/') ? href : `/${href}`);
+    }
+
+    _guessCalendarsHome(url, username) {
+        if (!url || !username)
+            return null;
+        let trimmed = url.replace(/\/$/, '');
+        if (/\/calendars\/[^/]+$/i.test(trimmed))
+            return trimmed + '/';
+        let davRoot = trimmed.match(/^(https?:\/\/[^/]+\/remote\.php\/dav)/i);
+        if (davRoot)
+            return `${davRoot[1]}/calendars/${encodeURIComponent(username)}/`;
+        return null;
+    }
+
+    _decodeXmlText(value) {
+        return value
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/&amp;/g, '&');
+    }
+
+    _parseCalendars(data, baseUrl) {
+        let calendars = [];
+        let responseRegex = /<(?:[\w-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?response>/gi;
+        let match;
+
+        while ((match = responseRegex.exec(data)) !== null) {
+            let response = match[1];
+            let hrefMatch = /<(?:[\w-]+:)?href\b[^>]*>([^<]+)<\/(?:[\w-]+:)?href>/i.exec(response);
+            if (!hrefMatch)
+                continue;
+
+            let isCalendar = /<(?:[\w-]+:)?calendar\b/i.test(response);
+            let isDeleted = /deleted-calendar/i.test(response);
+            if (!isCalendar || isDeleted)
+                continue;
+
+            let displayNameMatch = /<(?:[\w-]+:)?displayname\b[^>]*>([^<]*)<\/(?:[\w-]+:)?displayname>/i.exec(response);
+            let name = displayNameMatch ? this._decodeXmlText(displayNameMatch[1].trim()) : '';
+            if (!name || name === 'My Contacts')
+                continue;
+
+            let comps = [...response.matchAll(/name="(V[A-Z]+)"/gi)].map(m => m[1].toUpperCase());
+            // Prefer task lists; keep event-only calendars out of the tasks UI
+            if (comps.length && !comps.includes('VTODO'))
+                continue;
+
+            let href = this._decodeXmlText(hrefMatch[1].trim());
+            calendars.push({
+                url: this._absoluteUrl(baseUrl, href),
+                name,
+            });
+        }
+
+        return calendars;
+    }
+
+    async _propfind(session, url, authString) {
+        let message = Soup.Message.new('PROPFIND', url);
+        message.request_headers.append('Authorization', 'Basic ' + authString);
+        message.request_headers.append('Depth', '1');
+        message.request_headers.append('Content-Type', 'application/xml');
+
+        let propfindBody = `<?xml version="1.0"?>
+<propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <prop>
+    <resourcetype/>
+    <displayname/>
+    <C:supported-calendar-component-set/>
+  </prop>
+</propfind>`;
+        message.set_request_body_from_bytes(
+            'application/xml',
+            new GLib.Bytes(new TextEncoder().encode(propfindBody))
+        );
+
+        let bytes = await session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
+        if (message.status_code !== 207)
+            return {ok: false, status: message.status_code, data: null};
+
+        let decoder = new TextDecoder('utf-8');
+        return {ok: true, status: message.status_code, data: decoder.decode(bytes.get_data())};
+    }
+
     async _refreshTasks() {
         this._menuSection.removeAll();
         try {
@@ -154,58 +269,30 @@ export default class CaldavTasksExtension extends Extension {
             }
 
             let session = new Soup.Session();
-            let message = Soup.Message.new('PROPFIND', creds.url);
-            let credentials = `${creds.username}:${creds.password}`;
-            let authString = GLib.base64_encode(
-                new TextEncoder().encode(credentials)
-            );
-            message.request_headers.append('Authorization', 'Basic ' + authString);
-            message.request_headers.append('Depth', '1');
-            message.request_headers.append('Content-Type', 'application/xml');
-            
-            let propfindBody = `<?xml version="1.0"?>
-<propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <prop>
-    <resourcetype/>
-    <displayname/>
-    <C:supported-calendar-component-set/>
-  </prop>
-</propfind>`;
-            message.set_request_body_from_bytes(
-                'application/xml',
-                new GLib.Bytes(new TextEncoder().encode(propfindBody))
-            );
+            let authString = this._authHeader(creds.username, creds.password);
+            let prop = await this._propfind(session, creds.url, authString);
 
-            let bytes = await session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
-
-            if (message.status_code !== 207) {
-                this._menuSection.addMenuItem(new PopupMenu.PopupMenuItem(`Error: HTTP ${message.status_code}`));
+            if (!prop.ok) {
+                this._menuSection.addMenuItem(new PopupMenu.PopupMenuItem(`Error: HTTP ${prop.status}`));
                 return;
             }
 
-            let decoder = new TextDecoder('utf-8');
-            let data = decoder.decode(bytes.get_data());
-            
-            this._allCalendars = [];
-            let responseRegex = /<response>([\s\S]*?)<\/response>/g;
-            let match;
-            
-            while ((match = responseRegex.exec(data)) !== null) {
-                let response = match[1];
-                let hrefMatch = /<href>([^<]+)<\/href>/.exec(response);
-                let displayNameMatch = /<displayname>([^<]+)<\/displayname>/.exec(response);
+            this._allCalendars = this._parseCalendars(prop.data, creds.url);
 
-                if (hrefMatch && displayNameMatch && 
-                    displayNameMatch[1] !== 'My Contacts') {
-                    let href = hrefMatch[1];
-                    let originMatch = creds.url.match(/^(https?:\/\/[^\/]+)/);
-                    let origin = originMatch ? originMatch[1] : creds.url;
-                    
-                    this._allCalendars.push({
-                        url: origin + href,
-                        name: displayNameMatch[1]
-                    });
+            // Nextcloud: /remote.php/dav is too high — retry under /calendars/<user>/
+            if (this._allCalendars.length === 0) {
+                let calendarsUrl = this._guessCalendarsHome(creds.url, creds.username);
+                if (calendarsUrl) {
+                    let retry = await this._propfind(session, calendarsUrl, authString);
+                    if (retry.ok)
+                        this._allCalendars = this._parseCalendars(retry.data, calendarsUrl);
                 }
+            }
+
+            if (this._allCalendars.length === 0) {
+                this._menuSection.addMenuItem(new PopupMenu.PopupMenuItem('No task calendars found'));
+                this._populateCalendarSelector();
+                return;
             }
 
             this._populateCalendarSelector();
@@ -217,10 +304,10 @@ export default class CaldavTasksExtension extends Extension {
                 allTasks = allTasks.concat(tasks);
             }
 
+            this._cachedTasks = allTasks;
             if (allTasks.length === 0) {
                 this._menuSection.addMenuItem(new PopupMenu.PopupMenuItem('No tasks found'));
             } else {
-                this._cachedTasks = allTasks;
                 this._renderTasksFromCache();
             }
         } catch (e) {
@@ -230,12 +317,15 @@ export default class CaldavTasksExtension extends Extension {
 
     _renderTasksFromCache() {
         this._menuSection.removeAll();
-        
+
         let tasksToDisplay = this._cachedTasks;
         if (this._selectedCalendarUrl !== null) {
-            tasksToDisplay = this._cachedTasks.filter(task => task.calendarUrl === this._selectedCalendarUrl);
+            tasksToDisplay = tasksToDisplay.filter(task => task.calendarUrl === this._selectedCalendarUrl);
         }
-        
+        if (this._settings.get_boolean('hide-completed')) {
+            tasksToDisplay = tasksToDisplay.filter(task => !task.completed);
+        }
+
         if (tasksToDisplay.length === 0) {
             this._menuSection.addMenuItem(new PopupMenu.PopupMenuItem('No tasks found'));
             return;
@@ -279,10 +369,15 @@ export default class CaldavTasksExtension extends Extension {
 
             item.add_child(circle);
 
-            let label = new St.Label({ 
+            let label = new St.Label({
                 text: task.summary,
-                x_expand: true
+                style_class: 'task-summary',
+                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
             });
+            label.clutter_text.line_wrap = true;
+            label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
             if (task.completed) {
                 label.add_style_class_name('task-completed');
             }
@@ -359,31 +454,60 @@ export default class CaldavTasksExtension extends Extension {
         return this._parseTasks(data);
     }
 
+    _unfoldIcal(text) {
+        // RFC 5545: long lines are folded with CRLF + space/tab
+        return text.replace(/\r?\n[ \t]/g, '');
+    }
+
+    _unescapeIcalText(value) {
+        return value
+            .replace(/\\n/gi, '\n')
+            .replace(/\\,/g, ',')
+            .replace(/\\;/g, ';')
+            .replace(/\\\\/g, '\\');
+    }
+
+    _icalProp(block, name) {
+        // Match PROP or PROP;params:value, including previously folded continuations
+        let re = new RegExp(`(?:^|\\r?\\n)${name}(?:;[^:\\r\\n]*)?:([^\\r\\n]*)`, 'i');
+        let match = re.exec(block);
+        return match ? match[1] : null;
+    }
+
     _parseTasks(data) {
         let tasks = [];
         let vcalendarRegex = /BEGIN:VCALENDAR([\s\S]*?END:VCALENDAR)/g;
-        let hrefRegex = /<href>([^<]+)<\/href>/g;
+        let hrefRegex = /<(?:[\w-]+:)?href\b[^>]*>([^<]+)<\/(?:[\w-]+:)?href>/gi;
         let hrefs = [];
         let match;
         while ((match = hrefRegex.exec(data)) !== null) {
-            hrefs.push(match[1]);
+            hrefs.push(this._decodeXmlText(match[1].trim()));
         }
         let i = 0;
         while ((match = vcalendarRegex.exec(data)) !== null) {
             let vcal = match[0];
             let vtodoMatch = /BEGIN:VTODO([\s\S]*?)END:VTODO/.exec(vcal);
-            let summaryMatch = /SUMMARY:([^\r\n]+)/.exec(vcal);
-            let completedMatch = /STATUS:COMPLETED/.exec(vcal);
-            let uidMatch = /UID:([^\r\n]+)/.exec(vcal);
-            let dueMatch = /DUE[;:]([^\r\n]+)/.exec(vcal);
-            if (summaryMatch && uidMatch && vtodoMatch) {
+            if (!vtodoMatch) {
+                i++;
+                continue;
+            }
+
+            let vtodoRaw = vtodoMatch[0];
+            let vtodo = this._unfoldIcal(vtodoRaw);
+            let summaryRaw = this._icalProp(vtodo, 'SUMMARY');
+            let uid = this._icalProp(vtodo, 'UID');
+            let due = this._icalProp(vtodo, 'DUE');
+            let status = (this._icalProp(vtodo, 'STATUS') || '').toUpperCase();
+            let completed = status === 'COMPLETED' || /(?:^|\r?\n)COMPLETED[:;]/i.test(vtodo);
+
+            if (summaryRaw && uid) {
                 tasks.push({
-                    summary: summaryMatch[1],
-                    completed: !!completedMatch,
-                    uid: uidMatch[1],
-                    due: dueMatch ? dueMatch[1] : null,
+                    summary: this._unescapeIcalText(summaryRaw),
+                    completed,
+                    uid,
+                    due,
                     vcal: vcal,
-                    vtodo: vtodoMatch[0],
+                    vtodo: vtodoRaw,
                     href: hrefs[i] || '',
                 });
             }
@@ -392,9 +516,14 @@ export default class CaldavTasksExtension extends Extension {
         return tasks;
     }
 
+    _taskObjectUrl(task) {
+        let creds = this._getCredentials();
+        return this._absoluteUrl(creds.url, task.href);
+    }
+
     async _completeTask(task) {
         let creds = this._getCredentials();
-        let url = creds.url.replace(/\/$/, '') + task.href.replace(creds.url.replace(/\/$/, ''), '');
+        let url = this._taskObjectUrl(task);
         let completedVtodo = task.vtodo
             .replace(/BEGIN:VTODO\r?\n/, '')
             .replace(/END:VTODO/, '')
@@ -424,7 +553,7 @@ export default class CaldavTasksExtension extends Extension {
 
     async _uncompleteTask(task) {
         let creds = this._getCredentials();
-        let url = creds.url.replace(/\/$/, '') + task.href.replace(creds.url.replace(/\/$/, ''), '');
+        let url = this._taskObjectUrl(task);
         let uncompletedVtodo = task.vtodo
             .replace(/BEGIN:VTODO\r?\n/, '')
             .replace(/END:VTODO/, '')
@@ -453,7 +582,7 @@ export default class CaldavTasksExtension extends Extension {
 
     async _deleteTask(task) {
         let creds = this._getCredentials();
-        let url = creds.url.replace(/\/$/, '') + task.href.replace(creds.url.replace(/\/$/, ''), '');
+        let url = this._taskObjectUrl(task);
         let session = new Soup.Session();
         let credentials = `${creds.username}:${creds.password}`;
         let authString = GLib.base64_encode(
