@@ -16,5 +16,10 @@
       <summary>Password</summary>
       <description>Your CalDAV password</description>
     </key>
+    <key name="hide-completed" type="b">
+      <default>true</default>
+      <summary>Hide completed tasks</summary>
+      <description>Do not show completed tasks in the panel list</description>
+    </key>
   </schema>
 </schemalist>
